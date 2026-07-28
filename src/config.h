@@ -267,7 +267,7 @@ struct Config {
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
 
-      std::string config_filename{"audio_processor_config.json"};
+      std::string config_filename;
       std::optional<std::string> adapter_filename{};
 
       struct Inputs {
