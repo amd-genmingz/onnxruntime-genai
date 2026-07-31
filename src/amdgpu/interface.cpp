@@ -184,6 +184,15 @@ struct Interface : AMDGPUInterface {
 
   DeviceType GetType() const override { return DeviceType::AMDGPU; }
 
+  void ShapeInitSessionProviderOptions(Config::ProviderOptions& init_options,
+                                       const Config::ProviderOptions* user_options) const override {
+    // The AMD GPU umbrella EP selects its backend from a "profile" provider option.
+    // The device-init dummy session has no inline options, so reuse whatever the user
+    // configured for this device in genai_config instead of hardcoding a profile.
+    if (user_options)
+      init_options.options = user_options->options;
+  }
+
   void InitOrt(const OrtApi& /*api*/, Ort::Allocator& allocator) override {
     assert(!ort_allocator_);
     ort_allocator_ = &allocator;
