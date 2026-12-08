@@ -256,6 +256,14 @@ fused** into one `(a+1)`-token head forward issued at the top of the next round
 (`pending_refeed_count_`, `merged_tokens_`, `refeed_multi_`). The head KV is therefore left in its
 speculative state between rounds and rewound lazily — nothing reads it in between.
 
+For eager AMDGPU greedy decoding with `N > 1`, `ORTGENAI_MTP_DEFER_TARGET_REPLAY=1`
+can avoid some separate target replay calls on non-windowed models. It restores the
+same snapshot after rejection, but carries the committed suffix into the next
+verify, reducing the next draft count to fit within the configured verify width.
+If the suffix would leave no room for a draft, it replays the suffix immediately
+and starts with a fresh anchor. This experimental path uses the wider verify's
+correction token and hidden row, so near-ties can change the greedy output.
+
 #### Round: sampling (`do_sample=true`, any `N`)
 
 Same structure, but each draft is sampled from its truncated `q_k` (recorded in

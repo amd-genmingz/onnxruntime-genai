@@ -227,6 +227,11 @@ struct MtpGenerator {
   size_t pending_refeed_head_len_{0};   // head KV length to rewind to before the fused forward
   std::vector<int32_t> merged_tokens_;  // [d0..d_{a-1}, next_token_] for the fused forward
 
+  // The committed suffix not yet materialized in main_'s state. It is re-fed
+  // before the next verify, within the ordinary verify width.
+  int pending_target_rows_{};
+  bool defer_target_replay_{false};
+
   SpeculativeStats stats_{};
 };
 

@@ -4,6 +4,7 @@
 #include "generators.h"
 #include "search.h"
 #include "constrained_logits_processor.h"
+#include "models/env_utils.h"
 #include "models/model.h"
 #include "mtp_generator.h"
 #include "decoding/speculative_sampling.h"
@@ -145,6 +146,9 @@ MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, cons
   // decoding (see GenerateStepMultiSample). Greedy (do_sample=false or temperature==0) keeps the
   // original argmax accept path.
   sampling_ = params.search.do_sample && params.search.temperature > 0.0f;
+  GetEnv("ORTGENAI_MTP_DEFER_TARGET_REPLAY", defer_target_replay_);
+  defer_target_replay_ &= !sampling_ && !main_params_->use_graph_capture &&
+                          main_model_.p_device_->GetType() == DeviceType::AMDGPU;
   top_k_ = params.search.top_k;
   top_p_ = params.search.top_p;
   temperature_ = params.search.temperature;
@@ -722,6 +726,7 @@ void MtpGenerator::Reset() {
   stats_ = {};
   next_token_ = 0;
   length_ = 0;
+  pending_target_rows_ = 0;
   head_len_ = 0;
   primed_ = false;
   done_ = false;
@@ -815,7 +820,9 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
 }
 
 void MtpGenerator::GenerateStepMulti(int32_t t) {
-  const int N = std::min(num_speculative_tokens_, static_cast<int>(max_length_ - length_ - 1));
+  const int prefix = pending_target_rows_;
+  const size_t anchor = length_ - static_cast<size_t>(prefix);
+  const int N = std::min(num_speculative_tokens_ - prefix, static_cast<int>(max_length_ - length_ - 1));
   stats_.rounds++;
   stats_.completed_rounds++;
   stats_.draft_tokens_proposed += static_cast<size_t>(N);
@@ -907,7 +914,7 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
   // Legacy per-token windows commit without a baseline copy. Replay fallback and compact
   // transition reconstruction still need the pre-verify state.
   const bool direct_commit = main_->CanCropRecurrentState();
-  if (!direct_commit || main_->state_->CropRequiresSnapshot()) main_->SnapshotState();
+  if (prefix == 0 && (!direct_commit || main_->state_->CropRequiresSnapshot())) main_->SnapshotState();
 
   const bool device_verify_input = verify_tokens_device_.size() >= static_cast<size_t>(N + 1);
   if (device_verify_input) {
@@ -921,12 +928,13 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
         .CopyFrom(drafts_device_.subspan(0, static_cast<size_t>(N)));
     main_->AppendTokens(verify_tokens_device_.subspan(0, static_cast<size_t>(N + 1)));
   } else {
-    verify_tokens_[0] = t;
-    for (int k = 0; k < N; ++k) verify_tokens_[k + 1] = drafts_[k];
-    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), N + 1));
+    std::copy_n(sequence_.data() + anchor, prefix, verify_tokens_.data());
+    verify_tokens_[prefix] = t;
+    for (int k = 0; k < N; ++k) verify_tokens_[prefix + k + 1] = drafts_[k];
+    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), prefix + N + 1));
   }
   stats_.target_forward_passes++;
-  ArgmaxMainRows(0, N + 1, verify_argmax_.data());  // main's real token after each verify position
+  ArgmaxMainRows(prefix, N + 1, verify_argmax_.data());
 
   if (device_verify_input) {
     // ArgmaxMainRows is the existing CPU acceptance boundary and synchronizes the target result.
@@ -976,7 +984,7 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
     // Rows 0..a-1 are contiguous in both the verify output and the merged buffer: one D2D copy.
     // Row a is filled in by the finalize phase below from hidden_slice_.
     Tensor& hbuf = *refeed_multi_[a + 1];
-    CopyHiddenRows(vhidden, 0, a, hbuf.GetByteSpan());
+    CopyHiddenRows(vhidden, prefix, a, hbuf.GetByteSpan());
     for (int k = 0; k < a; ++k) merged_tokens_[k] = drafts_[k];
   }
 
@@ -985,8 +993,9 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
     // main KV / recurrent state is exactly at L + (N+1). The bonus token is main's prediction at the
     // last verify row (mirrors the N=1 accept path, which likewise commits a batched-forward token).
     next_token_ = verify_argmax_[a];
-    CopyHiddenRow(vhidden, a, *hidden_slice_);
+    CopyHiddenRow(vhidden, prefix + a, *hidden_slice_);
     length_ += static_cast<size_t>(N) + 1;
+    pending_target_rows_ = 0;
   } else if (direct_commit) {
     // Partial accept, DIRECT ARENA COMMIT: the batched verify already advanced the KV and the
     // per-token recurrent window through every verify token, so crop both to the accepted length
@@ -998,21 +1007,32 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
     next_token_ = verify_argmax_[a];
     CopyHiddenRow(vhidden, a, *hidden_slice_);
     length_ += static_cast<size_t>(a) + 1;
+  } else if (defer_target_replay_ && prefix + a + 1 < num_speculative_tokens_) {
+    // Keep at least one draft slot in the next verify. The anchor's snapshot
+    // remains valid until a full accept or the bounded replay below.
+    next_token_ = verify_argmax_[a];
+    CopyHiddenRow(vhidden, prefix + a, *hidden_slice_);
+    main_->RewindToLength(anchor);
+    pending_target_rows_ = prefix + a + 1;
+    length_ += static_cast<size_t>(a) + 1;
   } else {
     // Rejection at position a: the batched verify over-appended N-a wrong tokens and cannot be
     // partially cropped (the linear-attention recurrent state has no per-token rollback). Restore
     // the recurrent snapshot at L and re-run only the committed prefix [t, d0..d_{a-1}]. Reading the
     // bonus + its hidden from THIS forward keeps the carried state consistent with the committed
     // sequence (the a==0 case degenerates to the exact N=1 single-token decode re-run).
-    main_->RewindToLength(length_);
-    verify_tokens_[0] = t;
-    for (int k = 0; k < a; ++k) verify_tokens_[k + 1] = drafts_[k];
-    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), a + 1));
+    main_->RewindToLength(anchor);
+    if (device_verify_input) {
+      verify_tokens_[0] = t;
+      for (int k = 0; k < a; ++k) verify_tokens_[k + 1] = drafts_[k];
+    }
+    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), prefix + a + 1));
     stats_.target_forward_passes++;
     OrtValue* rhidden = main_->state_->GetOutput(hs_name.c_str());
-    ArgmaxMainRows(a, 1, &next_token_);         // main's token after the committed prefix
-    CopyHiddenRow(rhidden, a, *hidden_slice_);  // hidden paired with the bonus token
+    ArgmaxMainRows(prefix + a, 1, &next_token_);
+    CopyHiddenRow(rhidden, prefix + a, *hidden_slice_);
     length_ += static_cast<size_t>(a) + 1;
+    pending_target_rows_ = 0;
   }
 
   // Row a of the fused refeed buffer pairs with next_token_ (committed at the top of the next
