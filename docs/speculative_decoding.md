@@ -403,6 +403,87 @@ copy, falling back to a host-staged copy only when ORT placed the source on the 
 
 ---
 
+### Contiguous-KV DFlash2 package
+
+`DFlash2Generator` is a separate, single-request greedy generator for models
+whose verify graph keeps a contiguous, preallocated KV cache. It does not
+change the paged DFlash2 Engine path. The generator is configured by a
+`model.dflash2.contiguous` block in `genai_config.json`; pass the folder that
+holds that config. Execution providers are appended from
+`model.decoder.session_options.provider_options` the same way as for
+`og.Model`, so an execution provider library is registered the same way:
+
+```python
+generator = og.DFlash2Generator(config_path, len(input_ids) + max_new_tokens)
+generator.reset()  # Up to model.dflash2.num_draft_tokens drafts per round.
+generator.append_tokens(input_ids)
+while not generator.is_done():
+    generator.generate_next_token()
+```
+
+The generator uses four graphs:
+
+| Field | Role |
+|---|---|
+| `model.dflash2.contiguous.verify_filename` | Target verify graph: per-row greedy tokens and drafter hidden states |
+| `model.dflash2.contiguous.rollback_filename` | Replays recurrent state over the accepted prefix after a rejection |
+| `model.dflash2.filename` | Block drafter |
+| `model.embedding.filename` | Token embeddings for the drafter block and, when the verify graph takes them, the target |
+
+The verify graph and rollback graph use `model.decoder.session_options`. The
+drafter uses `model.dflash2.session_options` when present, otherwise the
+decoder's. The embedding graph uses `model.embedding.session_options` when
+present, otherwise the decoder's; an entry without `provider_options` runs on
+CPU. The verify, rollback and draft graphs must share the decoder's device.
+
+Verify graph inputs are matched by the `model.decoder.inputs` names and name
+templates, expanded over `model.decoder.num_hidden_layers`. Optional inputs
+(`input_ids`, `inputs_embeds`, `attention_mask`, `position_ids`,
+`rotary_position_ids`, `past_sequence_length`) are bound only when the graph
+declares them; position inputs may be `[batch, rows]` or
+`[planes, batch, rows]`. Key, value and indexer caches are allocated with
+`max_cache_length` slots and are shared between the input and output bindings.
+Conv, recurrent and PLE-conv states are double-buffered: full acceptance takes
+the verify output, and rejection runs the rollback graph over the accepted
+prefix. The rollback graph's other inputs must be per-row verify outputs with
+matching names. The PLE token input receives the last committed tokens,
+left-padded with `model.decoder.ple_token_pad_id` (or `model.pad_token_id`).
+A verify graph input that matches no configured name is rejected.
+
+| `model.dflash2.contiguous` field | Default | Meaning |
+|---|---|---|
+| `verify_filename` | required | Verify graph |
+| `rollback_filename` | required | Rollback graph |
+| `max_cache_length` | required | Cache slots; `max_length + block_size` must fit |
+| `prefill_chunk_size` | `256` | Prompt rows per verify call during prefill |
+| `confidence_threshold` | `0.6` | Draft cutoff, applied from the second candidate |
+| `verify_outputs.next_tokens` | `next_ids` | int64 per-row greedy tokens |
+| `verify_outputs.aux_hidden_states` | `dflash_taps` | Hidden states fed to the drafter |
+| `draft_inputs.context_hidden_states` | `ctx_taps` | Committed rows of `aux_hidden_states` |
+| `draft_inputs.context_position_ids` | `ctx_pos` | Positions of those rows |
+| `draft_inputs.block_embeds` | `block_embeds` | Embeddings of the anchor and mask tokens |
+| `draft_inputs.block_position_ids` | `block_pos` | Positions of the draft block |
+| `draft_inputs.anchor_id` | `anchor_id` | Last committed token |
+| `draft_inputs.past_key_names` / `past_value_names` | `past_k%d` / `past_v%d` | Drafter cache, over `model.dflash2.num_hidden_layers` |
+| `draft_outputs.token_ids` | `draft_ids` | int64 `[1, num_draft_tokens]` |
+| `draft_outputs.confidence` | `conf` | float per-draft confidence |
+| `draft_outputs.present_key_names` / `present_value_names` | `present_k%d` / `present_v%d` | Updated drafter cache |
+
+The generator also reads `model.dflash2.block_size`, `num_draft_tokens`
+(`0 < num_draft_tokens < block_size`), `mask_token_id`,
+`num_key_value_heads` and `head_size`, plus `model.eos_token_id` and
+`model.vocab_size`. Dynamic cache head counts and head sizes fall back to the
+`num_key_value_heads` and `head_size` of the decoder or the drafter.
+
+The confidence-threshold argument overrides the config value. `reset(0)` runs
+a plain baseline on the same verify graph. The generator is text-only; it does
+not support sampling, paging, or DSpark drafters.
+
+The first token is delivered from prefill. The first draft call is included
+in the subsequent decode time. `draft_tokens_proposed` counts
+all drafts sent to verification; `draft_tokens_evaluated` counts through the
+first rejection. The acceptance rate uses the proposed count.
+
 ## 5. API surface
 
 ### C
