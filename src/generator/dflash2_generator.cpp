@@ -450,7 +450,7 @@ struct DFlash2Generator::State {
     auto count = value->GetTensorTypeAndShapeInfo()->GetElementCount();
     if (count) {
       auto host = OrtValue::CreateTensor(Ort::Allocator::GetWithDefaultOptions(), shape, type);
-      std::fill_n(static_cast<uint8_t*>(host->GetTensorMutableRawData()), count * ElementSize(type), 0);
+      std::fill_n(static_cast<uint8_t*>(host->GetTensorMutableRawData()), count * ElementSize(type), uint8_t{0});
       env_.CopyTensors({host.get()}, {value.get()}, nullptr);
     }
     return value;
