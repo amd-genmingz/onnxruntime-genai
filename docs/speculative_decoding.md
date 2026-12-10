@@ -275,6 +275,41 @@ snapshot and replays the committed prefix. Under sampling this is a non-issue by
 
 ### Device offloads
 
+Eager greedy MTP on AMDGPU can use an optional `next_tokens` output from
+either the target or head graph. This output is INT64 `[batch, sequence, 1]`
+and contains the first maximum index of each logits row. The MTP state
+requests these IDs instead of the full logits output. Ordinary generation,
+sampling, and target logits penalties still use `logits`; these graphs
+should retain that output.
+
+Use `tools/python/add_mtp_greedy_output.py original.onnx greedy.onnx` to add
+the output without rewriting external weights. Write the new graph alongside
+the original, and point the corresponding decoder or MTP configuration at it.
+The source must expose logits for every row needed by MTP verification.
+
+For eager greedy MTP, set
+`speculative.mtp_draft_confidence_threshold` in the target config or pass it to
+`params.set_speculative_options()`. The range is `[0, 1]`; `0` (default)
+disables the gate. With `max_draft_tokens=1`, a draft below the threshold
+is skipped: the target advances by one token without a snapshot or a
+two-row verify. With a larger draft budget, the first draft is always
+proposed. Starting with the second draft, the first probability below
+the threshold ends the chain; that draft and its suffix are not sent to
+verification. Skipped drafts are not counted as proposed, evaluated, or
+rejected. If a verified draft is rejected, the existing state handling
+is unchanged.
+
+On AMDGPU or CPU, the head must expose `next_tokens` and a float32 `[batch, sequence, 1]`
+probability output named by `model.decoder.outputs.greedy_token_probability`
+in the standalone head config. Use
+`tools/python/add_mtp_greedy_output.py greedy.onnx confident.onnx --probability-only`
+to add `next_token_probability` from the head's logits (opset 18 or newer).
+The logits can be an internal graph value. Set the head decoder filename
+to `confident.onnx` and the probability output mapping to
+`next_token_probability`. For a restricted vocabulary this probability
+is normalized over the candidate vocabulary of the head, not the target's
+vocabulary.
+
 MTP adds five `DeviceInterface` virtuals ([src/smartptrs.h](../src/smartptrs.h), CUDA
 implementations in [src/ep/cuda/interface.cpp](../src/ep/cuda/interface.cpp)). All are appended at the end
 of the struct for vtable/ABI stability and return `false` on devices without an implementation, so
