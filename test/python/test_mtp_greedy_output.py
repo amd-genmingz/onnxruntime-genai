@@ -42,9 +42,22 @@ def test_add_greedy_output(tmp_path, vocab):
     np.testing.assert_array_equal(retained, logits)
     np.testing.assert_array_equal(tokens, logits.argmax(axis=-1, keepdims=True))
 
+    probability_graph = tmp_path / "probability.onnx"
+    module.add_greedy_probability(destination, probability_graph, "logits")
+    onnx.checker.check_model(probability_graph)
+    confidence = ReferenceEvaluator(str(probability_graph)).run(
+        ["next_token_probability"], {"input": logits}
+    )[0]
+    fp32 = logits.astype(np.float32)
+    expected = 1 / np.exp(fp32 - fp32.max(axis=-1, keepdims=True)).sum(axis=-1, keepdims=True)
+    np.testing.assert_allclose(confidence, expected, rtol=1e-6)
 
-@pytest.mark.parametrize(("use_graph_tokens", "defer_replay"), [(False, False), (True, False), (True, True)])
-def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay):
+
+@pytest.mark.parametrize(
+    ("use_graph_tokens", "defer_replay", "threshold"),
+    [(False, False, 0), (True, False, 0), (True, True, 0), (True, False, 0.5), (True, False, 1)],
+)
+def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold):
     og = pytest.importorskip("onnxruntime_genai")
     from onnx import TensorProto as T
     from onnx import helper as h
@@ -88,6 +101,14 @@ def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay):
         constants = [numpy_helper.from_array(table, "table")]
         if is_head:
             constants.extend([h.make_tensor("first", T.INT64, [], [0]), h.make_tensor("bad_logits", T.FLOAT, [], [0])])
+            if threshold:
+                outputs["greedy_token_probability"] = "custom_probability"
+                confidence = np.full((10, 1), 0.9, dtype=np.float32)
+                confidence[5] = 0.25  # A draft carried into the next round by DraftTwo.
+                confidence[8] = 0.5   # The threshold is inclusive.
+                constants.append(numpy_helper.from_array(confidence, "confidence"))
+                nodes.append(h.make_node("Gather", ["confidence", "input_ids"], ["custom_probability"]))
+                graph_outputs.append(value("custom_probability", T.FLOAT, 1, "rows", 1))
         else:
             constants.append(h.make_tensor("axis", T.INT64, [1], [2]))
         graph = h.make_graph(nodes, "mtp_test", inputs, graph_outputs, constants)
@@ -132,6 +153,19 @@ def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay):
     target, head = save_model(False), save_model(True)
     params = og.GeneratorParams(target)
     params.set_speculative_options(max_draft_tokens=2)
+    with pytest.raises(RuntimeError, match="between 0 and 1"):
+        params.set_speculative_options(mtp_draft_confidence_threshold=1.1)
+    if threshold:
+        params.set_speculative_options(mtp_draft_confidence_threshold=threshold)
+        with pytest.raises(RuntimeError, match="max_draft_tokens=1"):
+            og.MtpGenerator(target, head, params)
+        params.set_speculative_options(max_draft_tokens=1)
+        assert params.get_speculative_options()["mtp_draft_confidence_threshold"] == threshold
+    elif not use_graph_tokens:
+        params.set_speculative_options(max_draft_tokens=1, mtp_draft_confidence_threshold=0.5)
+        with pytest.raises(RuntimeError, match="greedy_token_probability"):
+            og.MtpGenerator(target, head, params)
+        params.set_speculative_options(max_draft_tokens=2, mtp_draft_confidence_threshold=0)
     generator = og.MtpGenerator(target, head, params)
     generator.append_tokens(np.array([1, 2], dtype=np.int32))
     for token in range(3, 10):
@@ -140,5 +174,12 @@ def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay):
         np.testing.assert_array_equal(generator.get_sequence(), np.arange(1, token + 1))
     assert generator.is_done()
     stats = generator.get_stats()
-    assert stats["draft_tokens_accepted"] > 0
+    if threshold == 1:
+        assert stats["draft_tokens_accepted"] == stats["draft_tokens_evaluated"] == 0
+    elif threshold == 0.5:
+        assert stats["rounds"] - stats["draft_tokens_proposed"] == 1
+        assert stats["draft_tokens_accepted"] == 3
+        assert stats["target_forward_passes"] == stats["rounds"]
+    else:
+        assert stats["draft_tokens_accepted"] > 0
     assert stats["correction_tokens"] == int(defer_replay)

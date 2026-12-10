@@ -20,6 +20,9 @@ void ExtraOutputs::Add(const std::vector<std::string>& all_output_names) {
   for (const auto& output_name : all_output_names_) {
     if (output_name == unused_output)
       continue;  // Only bind the selected representation of the decoder scores.
+    if (output_name == decoder_outputs.greedy_token_probability &&
+        (!state_.params_->mtp_use_graph_tokens || state_.params_->speculative.mtp_draft_confidence_threshold == 0.0f))
+      continue;
     if (std::none_of(state_.output_names_.begin(), state_.output_names_.end(),
                      [&](const std::string& elem) { return elem == output_name; })) {
       state_.output_names_.push_back(output_name.c_str());

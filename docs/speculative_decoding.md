@@ -298,6 +298,26 @@ the original, point the corresponding decoder at it, and set
 `model.decoder.outputs.greedy_token_ids` to `next_tokens`.
 The source must expose logits for every row needed by MTP verification.
 
+For eager greedy MTP with `max_draft_tokens=1`, set
+`speculative.mtp_draft_confidence_threshold` in the target config or pass it to
+`params.set_speculative_options()`. The range is `[0, 1]`; `0` (default)
+disables the gate. If the head's top-1 softmax probability is below the
+threshold, the target advances by one token without a snapshot or a
+two-row verify. A skipped draft is not counted as proposed, evaluated, or
+rejected. If a draft is verified and rejected, the existing replay path
+is unchanged.
+
+The head must expose its greedy IDs and a float32 `[batch, sequence, 1]`
+probability output named by `model.decoder.outputs.greedy_token_probability`
+in the standalone head config. Use
+`tools/python/add_mtp_greedy_output.py greedy.onnx confident.onnx --probability-only`
+to add `next_token_probability` from the head's logits (opset 18 or newer).
+The logits can be an internal graph value. Set the head decoder filename
+to `confident.onnx` and the probability output mapping to
+`next_token_probability`. For a restricted vocabulary this probability
+is normalized over the candidate vocabulary of the head, not the target's
+vocabulary.
+
 A decoder-only head can declare `inputs.past_sequence_length` without a
 current-length input or a sparse indexer. A standalone INT32 input gets the
 number of tokens already in the head's cache, excluding the rows in the current
