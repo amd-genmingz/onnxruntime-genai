@@ -786,6 +786,34 @@ struct OgaASRPostProcessor : OgaAbstract {
   }
 };
 
+struct OgaDFlash2Generator : OgaAbstract {
+  static std::unique_ptr<OgaDFlash2Generator> Create(const char* config_path, size_t max_length,
+                                                    float confidence_threshold = -1.0f) {
+    OgaDFlash2Generator* p;
+    OgaCheckResult(OgaCreateDFlash2Generator(config_path, max_length, confidence_threshold, &p));
+    return std::unique_ptr<OgaDFlash2Generator>(p);
+  }
+
+  void Reset(size_t max_draft_tokens = SIZE_MAX) {
+    OgaCheckResult(OgaDFlash2Generator_Reset(this, max_draft_tokens));
+  }
+  void AppendTokens(const int32_t* tokens, size_t count) {
+    OgaCheckResult(OgaDFlash2Generator_AppendTokens(this, tokens, count));
+  }
+  void GenerateNextToken() { OgaCheckResult(OgaDFlash2Generator_GenerateNextToken(this)); }
+  bool IsDone() const { return OgaDFlash2Generator_IsDone(this); }
+  size_t GetSequenceCount() const { return OgaDFlash2Generator_GetSequenceCount(this); }
+  const int32_t* GetSequenceData() const { return OgaDFlash2Generator_GetSequenceData(this); }
+
+  std::unique_ptr<OgaSpeculativeStats> GetSpeculativeStats() const {
+    OgaSpeculativeStats* stats;
+    OgaCheckResult(OgaDFlash2Generator_GetSpeculativeStats(this, &stats));
+    return std::unique_ptr<OgaSpeculativeStats>(stats);
+  }
+
+  static void operator delete(void* p) { OgaDestroyDFlash2Generator(static_cast<OgaDFlash2Generator*>(p)); }
+};
+
 struct OgaMtpGenerator : OgaAbstract {
   static std::unique_ptr<OgaMtpGenerator> Create(const OgaModel& main_model, const OgaModel& mtp_model, OgaGeneratorParams& params) {
     OgaMtpGenerator* p;

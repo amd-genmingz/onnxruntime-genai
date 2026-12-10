@@ -721,6 +721,30 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaMtpGenerator_GetSpeculativeStats(const Oga
 /** \brief Destroys the given MTP generator. */
 OGA_EXPORT void OGA_API_CALL OgaDestroyMtpGenerator(OgaMtpGenerator* generator);
 
+typedef struct OgaDFlash2Generator OgaDFlash2Generator;
+/** Creates a greedy text generator for a contiguous-KV DFlash2 model.
+ * config_path is the folder holding genai_config.json with a model.dflash2.contiguous block.
+ * Execution providers are appended from model.decoder.session_options as for OgaCreateModel.
+ * max_length includes the prompt. A negative confidence_threshold uses
+ * model.dflash2.contiguous.confidence_threshold.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateDFlash2Generator(const char* config_path, size_t max_length,
+                                                            float confidence_threshold, OgaDFlash2Generator** out);
+/** Resets state without reloading sessions; zero drafts runs the same target graph without speculation.
+ * SIZE_MAX selects model.dflash2.num_draft_tokens.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaDFlash2Generator_Reset(OgaDFlash2Generator* generator, size_t max_draft_tokens);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaDFlash2Generator_AppendTokens(OgaDFlash2Generator* generator,
+                                                                  const int32_t* input_ids, size_t input_ids_count);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaDFlash2Generator_GenerateNextToken(OgaDFlash2Generator* generator);
+OGA_EXPORT bool OGA_API_CALL OgaDFlash2Generator_IsDone(const OgaDFlash2Generator* generator);
+/** Sequence data remains valid until the next mutation of the generator. */
+OGA_EXPORT size_t OGA_API_CALL OgaDFlash2Generator_GetSequenceCount(const OgaDFlash2Generator* generator);
+OGA_EXPORT const int32_t* OGA_API_CALL OgaDFlash2Generator_GetSequenceData(const OgaDFlash2Generator* generator);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaDFlash2Generator_GetSpeculativeStats(const OgaDFlash2Generator* generator,
+                                                                         OgaSpeculativeStats** out);
+OGA_EXPORT void OGA_API_CALL OgaDestroyDFlash2Generator(OgaDFlash2Generator* generator);
+
 /**
  * \brief Returns true if the generator has finished generating all the sequences.
  * \param[in] generator The generator to check if it is done with generating all sequences.
