@@ -14,7 +14,15 @@ void ExtraOutputs::Add(const std::vector<std::string>& all_output_names) {
   // Add() should be called after all the outputs managed by GenAI are initialized
   all_output_names_ = all_output_names;
   extra_outputs_start_ = state_.output_names_.size();
+  const auto& decoder_outputs = state_.model_.config_->model.decoder.outputs;
+  const auto& unused_output = state_.params_->mtp_use_graph_tokens ? decoder_outputs.logits
+                                                                  : decoder_outputs.greedy_token_ids;
   for (const auto& output_name : all_output_names_) {
+    if (output_name == unused_output)
+      continue;  // Only bind the selected representation of the decoder scores.
+    if (output_name == decoder_outputs.greedy_token_probability &&
+        (!state_.params_->mtp_use_graph_tokens || state_.params_->speculative.mtp_draft_confidence_threshold == 0.0f))
+      continue;
     if (std::none_of(state_.output_names_.begin(), state_.output_names_.end(),
                      [&](const std::string& elem) { return elem == output_name; })) {
       state_.output_names_.push_back(output_name.c_str());

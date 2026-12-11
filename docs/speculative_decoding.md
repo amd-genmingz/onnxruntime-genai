@@ -256,6 +256,15 @@ fused** into one `(a+1)`-token head forward issued at the top of the next round
 (`pending_refeed_count_`, `merged_tokens_`, `refeed_multi_`). The head KV is therefore left in its
 speculative state between rounds and rewound lazily — nothing reads it in between.
 
+For eager greedy decoding with `N > 1` and host-managed draft tokens,
+`model.mtp.defer_target_replay: true`
+can avoid some separate target replay calls on non-windowed models. It restores the
+same snapshot after rejection, but carries the committed suffix into the next
+verify, reducing the next draft count to fit within the configured verify width.
+If the suffix would leave no room for a draft, it replays the suffix immediately
+and starts with a fresh anchor. This experimental path uses the wider verify's
+correction token and hidden row, so near-ties can change the greedy output.
+
 #### Round: sampling (`do_sample=true`, any `N`)
 
 Same structure, but each draft is sampled from its truncated `q_k` (recorded in
@@ -274,6 +283,55 @@ the same wide verify is not more decode-consistent; a non-windowed model restore
 snapshot and replays the committed prefix. Under sampling this is a non-issue by construction.
 
 ### Device offloads
+
+Eager greedy MTP can use `model.decoder.outputs.greedy_token_ids` in either
+the target or standalone head configuration to select a graph output by name.
+This output is INT64 `[batch, sequence, 1]`
+and contains the first maximum index of each logits row. The MTP state
+requests these IDs instead of the full logits output. Ordinary generation,
+sampling, and target logits penalties still use `logits`; these graphs
+should retain that output.
+
+Use `tools/python/add_mtp_greedy_output.py original.onnx greedy.onnx` to add
+the output without rewriting external weights. Write the new graph alongside
+the original, point the corresponding decoder at it, and set
+`model.decoder.outputs.greedy_token_ids` to `next_tokens`.
+The source must expose logits for every row needed by MTP verification.
+
+For eager greedy MTP, set
+`speculative.mtp_draft_confidence_threshold` in the target config or pass it to
+`params.set_speculative_options()`. The range is `[0, 1]`; `0` (default)
+disables the gate. With `max_draft_tokens=1`, a draft below the threshold
+is skipped: the target advances by one token without a snapshot or a
+two-row verify. With a larger draft budget, the first draft is always
+proposed. Starting with the second draft, the first probability below
+the threshold ends the chain; that draft and its suffix are not sent to
+verification. Skipped drafts are not counted as proposed, evaluated, or
+rejected. If a verified draft is rejected, the existing state handling
+is unchanged.
+
+The head must expose its greedy IDs and a float32 `[batch, sequence, 1]`
+probability output named by `model.decoder.outputs.greedy_token_probability`
+in the standalone head config. Use
+`tools/python/add_mtp_greedy_output.py greedy.onnx confident.onnx --probability-only`
+to add `next_token_probability` from the head's logits (opset 18 or newer).
+The logits can be an internal graph value. Set the head decoder filename
+to `confident.onnx` and the probability output mapping to
+`next_token_probability`. For a restricted vocabulary this probability
+is normalized over the candidate vocabulary of the head, not the target's
+vocabulary.
+
+A decoder-only head can declare `inputs.past_sequence_length` without a
+current-length input or a sparse indexer. A standalone INT32 input gets the
+number of tokens already in the head's cache, excluding the rows in the current
+forward. This also applies after rewind, where the head may refeed a prefix.
+
+Set `model.mtp.prefill_head` to `true` for heads trained to attend to the
+prompt. For each target prompt chunk, the head receives the hidden row at
+position `i` paired with prompt token `i + 1`. The final hidden row is held for
+the first generated token, which is handled by the normal drafting step.
+The target must expose hidden states for every prompt row. The option defaults
+to `false` to preserve the existing empty-head-cache behavior.
 
 MTP adds five `DeviceInterface` virtuals ([src/smartptrs.h](../src/smartptrs.h), CUDA
 implementations in [src/ep/cuda/interface.cpp](../src/ep/cuda/interface.cpp)). All are appended at the end
@@ -355,9 +413,10 @@ multimodal position state for a new prompt.
 
 MTP receives the main state's history, including the prompt's actual spatial
 coordinates and the generated-coordinate forecast. It must not independently
-reconstruct the image prompt as text token indices. The graph recomposes
-request-specific indexer rotary tables from this history, while current Q/K
-are normalized and rotated before sparse attention.
+reconstruct the image prompt as text token indices. A head that only accepts
+`position_ids` reads its current coordinates from the same history without
+binding a second history tensor. Graphs with a history input can recompose
+request-specific indexer rotary tables while rotating current Q/K separately.
 
 The dynamic Engine's existing text-only packed-position restriction is
 unchanged. For packed text execution requiring the history binding, each T/H/W
@@ -402,6 +461,92 @@ validates the source element type and byte count, then prefers a stream-ordered 
 copy, falling back to a host-staged copy only when ORT placed the source on the CPU.
 
 ---
+
+### Contiguous-KV DFlash2 package
+
+`DFlash2Generator` is a separate, single-request greedy generator for models
+whose verify graph keeps a contiguous, preallocated KV cache. It does not
+change the paged DFlash2 Engine path. The generator is configured by a
+`model.dflash2.contiguous` block in `genai_config.json`; pass the folder that
+holds that config. Execution providers are appended from
+`model.decoder.session_options.provider_options` the same way as for
+`og.Model`, so an execution provider library is registered the same way:
+
+```python
+generator = og.DFlash2Generator(config_path, len(input_ids) + max_new_tokens)
+generator.reset()  # Up to model.dflash2.num_draft_tokens drafts per round.
+generator.append_tokens(input_ids)
+while not generator.is_done():
+    generator.generate_next_token()
+```
+
+The generator uses four graphs:
+
+| Field | Role |
+|---|---|
+| `model.dflash2.contiguous.verify_filename` | Target verify graph: per-row greedy tokens and drafter hidden states |
+| `model.dflash2.contiguous.rollback_filename` | Replays recurrent state over the accepted prefix after a rejection |
+| `model.dflash2.filename` | Block drafter |
+| `model.embedding.filename` | Token embeddings for the drafter block and, when the verify graph takes them, the target |
+
+The verify graph and rollback graph use `model.decoder.session_options`. The
+drafter uses `model.dflash2.session_options` when present, otherwise the
+decoder's. The embedding graph uses `model.embedding.session_options` when
+present, otherwise the decoder's. Unspecified providers use CPU. The verify,
+rollback and draft graphs must share the decoder's device. Row slices are kept
+on the host for execution providers without offset tensor views. A registered
+plugin that returns raw device pointers from its allocator can set
+`"genai.dflash2.offset_tensor_views": "1"` in the decoder's session options to
+keep the sliced outputs on device. Running on CPU requires CPU kernels for
+every graph operator.
+
+Verify graph inputs are matched by the `model.decoder.inputs` names and name
+templates, expanded over `model.decoder.num_hidden_layers`. Optional inputs
+(`input_ids`, `inputs_embeds`, `attention_mask`, `position_ids`,
+`rotary_position_ids`, `past_sequence_length`) are bound only when the graph
+declares them; position inputs may be `[batch, rows]` or
+`[planes, batch, rows]`. Key, value and indexer caches are allocated with
+`max_cache_length` slots and are shared between the input and output bindings.
+Conv, recurrent and PLE-conv states are double-buffered: full acceptance takes
+the verify output, and rejection runs the rollback graph over the accepted
+prefix. The rollback graph's other inputs must be per-row verify outputs with
+matching names. The PLE token input receives the last committed tokens,
+left-padded with `model.decoder.ple_token_pad_id` (or `model.pad_token_id`).
+A verify graph input that matches no configured name is rejected.
+
+| `model.dflash2.contiguous` field | Default | Meaning |
+|---|---|---|
+| `verify_filename` | required | Verify graph |
+| `rollback_filename` | required | Rollback graph |
+| `max_cache_length` | required | Cache slots; `max_length + block_size` must fit |
+| `prefill_chunk_size` | `256` | Prompt rows per verify call during prefill |
+| `confidence_threshold` | `0.6` | Draft cutoff, applied from the second candidate |
+| `verify_outputs.next_tokens` | `next_ids` | int64 per-row greedy tokens |
+| `verify_outputs.aux_hidden_states` | `dflash_taps` | Hidden states fed to the drafter |
+| `draft_inputs.context_hidden_states` | `ctx_taps` | Committed rows of `aux_hidden_states` |
+| `draft_inputs.context_position_ids` | `ctx_pos` | Positions of those rows |
+| `draft_inputs.block_embeds` | `block_embeds` | Embeddings of the anchor and mask tokens |
+| `draft_inputs.block_position_ids` | `block_pos` | Positions of the draft block |
+| `draft_inputs.anchor_id` | `anchor_id` | Last committed token |
+| `draft_inputs.past_key_names` / `past_value_names` | `past_k%d` / `past_v%d` | Drafter cache, over `model.dflash2.num_hidden_layers` |
+| `draft_outputs.token_ids` | `draft_ids` | int64 `[1, num_draft_tokens]` |
+| `draft_outputs.confidence` | `conf` | float per-draft confidence |
+| `draft_outputs.present_key_names` / `present_value_names` | `present_k%d` / `present_v%d` | Updated drafter cache |
+
+The generator also reads `model.dflash2.block_size`, `num_draft_tokens`
+(`0 < num_draft_tokens < block_size`), `mask_token_id`,
+`num_key_value_heads` and `head_size`, plus `model.eos_token_id` and
+`model.vocab_size`. Dynamic cache head counts and head sizes fall back to the
+`num_key_value_heads` and `head_size` of the decoder or the drafter.
+
+The confidence-threshold argument overrides the config value. `reset(0)` runs
+a plain baseline on the same verify graph. The generator is text-only; it does
+not support sampling, paging, or DSpark drafters.
+
+The first token is delivered from prefill. The first draft call is included
+in the subsequent decode time. `draft_tokens_proposed` counts
+all drafts sent to verification; `draft_tokens_evaluated` counts through the
+first rejection. The acceptance rate uses the proposed count.
 
 ## 5. API surface
 

@@ -567,6 +567,8 @@ void GeneratorParams::SetSpeculativeNumber(std::string_view name, double value) 
 double GeneratorParams::GetSpeculativeNumber(std::string_view name) const {
   if (name == "max_draft_tokens")
     return static_cast<double>(speculative.max_draft_tokens);
+  if (name == "mtp_draft_confidence_threshold")
+    return speculative.mtp_draft_confidence_threshold;
   if (name == "ngram_size")
     return static_cast<double>(speculative.ngram_size);
   if (name == "min_adaptive_k")
@@ -951,6 +953,12 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
   }
 
   auto logits = RunWithRopeCache(next_tokens);
+  if (state_->params_->mtp_use_graph_tokens) {
+    // The owning MTP generator reads the selected IDs directly from the state.
+    last_action_ = Action::standard;
+    computed_logits_ = true;
+    return;
+  }
   if (g_log.enabled && g_log.model_logits) {
     auto& stream = Log("model_logits");
     DumpValues(stream, Ort::TypeToTensorType<float>, logits.CopyDeviceToCpu().data(), logits.size());

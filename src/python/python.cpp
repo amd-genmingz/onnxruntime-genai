@@ -247,6 +247,7 @@ struct PyGeneratorParams {
   pybind11::dict GetSpeculativeOptions() {
     pybind11::dict d;
     d["max_draft_tokens"] = params_->GetSpeculativeNumber("max_draft_tokens");
+    d["mtp_draft_confidence_threshold"] = params_->GetSpeculativeNumber("mtp_draft_confidence_threshold");
     d["ngram_size"] = params_->GetSpeculativeNumber("ngram_size");
     d["ngram_chained_lookup"] = params_->GetSpeculativeBool("ngram_chained_lookup");
     d["min_adaptive_k"] = params_->GetSpeculativeNumber("min_adaptive_k");
@@ -460,6 +461,32 @@ struct PyGenerator {
  private:
   std::unique_ptr<OgaGenerator> generator_;
   std::unique_ptr<OgaTensor> hidden_states_holder_;  // Keeps the staged hidden_states alive across the next step
+};
+
+struct PyDFlash2Generator {
+  PyDFlash2Generator(const std::string& config_path, size_t max_length, std::optional<float> confidence_threshold) {
+    generator_ = OgaDFlash2Generator::Create(config_path.c_str(), max_length, confidence_threshold.value_or(-1.0f));
+  }
+
+  void AppendTokens(ContiguousArray<int32_t> tokens) {
+    if (tokens.ndim() != 1)
+      throw std::invalid_argument("input_ids must be a 1D array");
+    generator_->AppendTokens(tokens.data(), static_cast<size_t>(tokens.size()));
+  }
+
+  void GenerateNextToken() { generator_->GenerateNextToken(); }
+  void Reset(std::optional<size_t> max_draft_tokens) { generator_->Reset(max_draft_tokens.value_or(SIZE_MAX)); }
+  bool IsDone() const { return generator_->IsDone(); }
+  pybind11::array_t<int32_t> GetSequence() const {
+    return pybind11::array_t<int32_t>({static_cast<pybind11::ssize_t>(generator_->GetSequenceCount())},
+                                      generator_->GetSequenceData());
+  }
+  pybind11::dict GetStats() const {
+    return ToSpeculativeStatsDict(*generator_->GetSpeculativeStats());
+  }
+
+ private:
+  std::unique_ptr<OgaDFlash2Generator> generator_;
 };
 
 struct PyMtpGenerator {
@@ -770,6 +797,16 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("set_active_adapter", &PyGenerator::SetActiveAdapter)
       .def("set_runtime_option", &PyGenerator::SetRuntimeOption)
       .def("get_speculative_stats", &PyGenerator::GetSpeculativeStats);
+
+  pybind11::class_<PyDFlash2Generator>(m, "DFlash2Generator")
+      .def(pybind11::init<const std::string&, size_t, std::optional<float>>(), "config_path"_a, "max_length"_a,
+           "confidence_threshold"_a = pybind11::none())
+      .def("append_tokens", &PyDFlash2Generator::AppendTokens)
+      .def("generate_next_token", &PyDFlash2Generator::GenerateNextToken)
+      .def("reset", &PyDFlash2Generator::Reset, "max_draft_tokens"_a = pybind11::none())
+      .def("is_done", &PyDFlash2Generator::IsDone)
+      .def("get_sequence", &PyDFlash2Generator::GetSequence)
+      .def("get_stats", &PyDFlash2Generator::GetStats);
 
   pybind11::class_<PyMtpGenerator>(m, "MtpGenerator")
       .def(pybind11::init<const OgaModel&, const OgaModel&, PyGeneratorParams&>())

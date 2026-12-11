@@ -639,6 +639,10 @@ struct DecoderOutputs_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "logits") {
       v_.logits = JSON::Get<std::string_view>(value);
+    } else if (name == "greedy_token_ids") {
+      v_.greedy_token_ids = JSON::Get<std::string_view>(value);
+    } else if (name == "greedy_token_probability") {
+      v_.greedy_token_probability = JSON::Get<std::string_view>(value);
     } else if (name == "present_key_names") {
       v_.present_key_names = JSON::Get<std::string_view>(value);
     } else if (name == "present_value_names") {
@@ -1376,6 +1380,10 @@ struct Mtp_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "enabled") {
       v_.enabled = JSON::Get<bool>(value);
+    } else if (name == "defer_target_replay") {
+      v_.defer_target_replay = JSON::Get<bool>(value);
+    } else if (name == "prefill_head") {
+      v_.prefill_head = JSON::Get<bool>(value);
     } else if (name == "filename") {
       v_.filename = JSON::Get<std::string_view>(value);
     } else if (name == "num_hidden_layers") {
@@ -1509,6 +1517,115 @@ struct Dflash2Outputs_Element : JSON::Element {
   Config::Model::Dflash2::Outputs& v_;
 };
 
+struct Dflash2ContiguousVerifyOutputs_Element : JSON::Element {
+  explicit Dflash2ContiguousVerifyOutputs_Element(Config::Model::Dflash2::Contiguous::VerifyOutputs& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "next_tokens") {
+      v_.next_tokens = JSON::Get<std::string_view>(value);
+    } else if (name == "aux_hidden_states") {
+      v_.aux_hidden_states = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::Model::Dflash2::Contiguous::VerifyOutputs& v_;
+};
+
+struct Dflash2ContiguousDraftInputs_Element : JSON::Element {
+  explicit Dflash2ContiguousDraftInputs_Element(Config::Model::Dflash2::Contiguous::DraftInputs& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "context_hidden_states") {
+      v_.context_hidden_states = JSON::Get<std::string_view>(value);
+    } else if (name == "context_position_ids") {
+      v_.context_position_ids = JSON::Get<std::string_view>(value);
+    } else if (name == "block_embeds") {
+      v_.block_embeds = JSON::Get<std::string_view>(value);
+    } else if (name == "block_position_ids") {
+      v_.block_position_ids = JSON::Get<std::string_view>(value);
+    } else if (name == "anchor_id") {
+      v_.anchor_id = JSON::Get<std::string_view>(value);
+    } else if (name == "past_key_names") {
+      v_.past_key_names = JSON::Get<std::string_view>(value);
+    } else if (name == "past_value_names") {
+      v_.past_value_names = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::Model::Dflash2::Contiguous::DraftInputs& v_;
+};
+
+struct Dflash2ContiguousDraftOutputs_Element : JSON::Element {
+  explicit Dflash2ContiguousDraftOutputs_Element(Config::Model::Dflash2::Contiguous::DraftOutputs& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "token_ids") {
+      v_.token_ids = JSON::Get<std::string_view>(value);
+    } else if (name == "confidence") {
+      v_.confidence = JSON::Get<std::string_view>(value);
+    } else if (name == "present_key_names") {
+      v_.present_key_names = JSON::Get<std::string_view>(value);
+    } else if (name == "present_value_names") {
+      v_.present_value_names = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::Model::Dflash2::Contiguous::DraftOutputs& v_;
+};
+
+struct Dflash2Contiguous_Element : JSON::Element {
+  explicit Dflash2Contiguous_Element(Config::Model::Dflash2::Contiguous& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "verify_filename") {
+      v_.verify_filename = JSON::Get<std::string_view>(value);
+    } else if (name == "rollback_filename") {
+      v_.rollback_filename = JSON::Get<std::string_view>(value);
+    } else if (name == "max_cache_length") {
+      v_.max_cache_length = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.max_cache_length <= 0) throw std::out_of_range("max_cache_length must be > 0");
+    } else if (name == "prefill_chunk_size") {
+      v_.prefill_chunk_size = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.prefill_chunk_size <= 0) throw std::out_of_range("prefill_chunk_size must be > 0");
+    } else if (name == "confidence_threshold") {
+      const double threshold = JSON::Get<double>(value);
+      if (!(threshold >= 0.0 && threshold <= 1.0))
+        throw std::out_of_range("confidence_threshold must be in [0, 1]");
+      v_.confidence_threshold = static_cast<float>(threshold);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "verify_outputs") {
+      return verify_outputs_;
+    }
+    if (name == "draft_inputs") {
+      return draft_inputs_;
+    }
+    if (name == "draft_outputs") {
+      return draft_outputs_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Dflash2::Contiguous& v_;
+  Dflash2ContiguousVerifyOutputs_Element verify_outputs_{v_.verify_outputs};
+  Dflash2ContiguousDraftInputs_Element draft_inputs_{v_.draft_inputs};
+  Dflash2ContiguousDraftOutputs_Element draft_outputs_{v_.draft_outputs};
+};
+
 struct Dflash2_Element : JSON::Element {
   explicit Dflash2_Element(Config::Model::Dflash2& v) : v_{v} {}
 
@@ -1603,6 +1720,9 @@ struct Dflash2_Element : JSON::Element {
     if (name == "gguf_initializers") {
       return gguf_initializers_;
     }
+    if (name == "contiguous") {
+      return contiguous_;
+    }
     throw JSON::unknown_value_error{};
   }
 
@@ -1646,6 +1766,7 @@ struct Dflash2_Element : JSON::Element {
   std::unique_ptr<RunOptions_Element> run_options_;
   Dflash2Inputs_Element inputs_{v_.inputs};
   Dflash2Outputs_Element outputs_{v_.outputs};
+  Dflash2Contiguous_Element contiguous_{v_.contiguous};
   SharedInitializers_Element shared_initializers_{v_.shared_initializers};
   GgufInitializers_Element gguf_initializers_{v_.gguf_initializers};
   IntArray_Element aux_hidden_state_layers_{v_.aux_hidden_state_layers};
@@ -3141,6 +3262,11 @@ struct Speculative_Element : JSON::Element {
             "speculative.max_draft_tokens must be between " + std::to_string(minimum) + " and " +
             std::to_string(kMaxDraftTokens) + " Got: " + std::to_string(k) + ".");
       v_.max_draft_tokens = k;
+    } else if (name == "mtp_draft_confidence_threshold") {
+      const auto threshold = JSON::Get<double>(value);
+      if (!(threshold >= 0.0 && threshold <= 1.0))
+        throw std::runtime_error("speculative.mtp_draft_confidence_threshold must be between 0 and 1.");
+      v_.mtp_draft_confidence_threshold = static_cast<float>(threshold);
     } else if (name == "ngram_size") {
       const int ngram_size = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (ngram_size != 0 && (ngram_size < 2 || ngram_size > kMaxNGramSize))
@@ -4413,6 +4539,8 @@ void ValidateModelPaths(const Config& config) {
   }
   validate_gguf(m.dflash2.gguf_initializers, "model.dflash2.gguf_initializers");
   validate_gguf(m.mtp.gguf_initializers, "model.mtp.gguf_initializers");
+  ValidateConfigPath(m.dflash2.contiguous.verify_filename, "model.dflash2.contiguous.verify_filename");
+  ValidateConfigPath(m.dflash2.contiguous.rollback_filename, "model.dflash2.contiguous.rollback_filename");
 }
 
 }  // namespace

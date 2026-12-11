@@ -16,6 +16,7 @@
 #include "runtime_settings.h"
 #include "search.h"
 #include "smartptrs.h"
+#include "generator/dflash2_generator.h"
 #include "generator/mtp_generator.h"
 #include "engine/engine.h"
 #include "stop_string_matcher.h"
@@ -98,6 +99,7 @@ struct OgaConfig : Generators::Config, OgaAbstract {};
 struct OgaGenerator : Generators::Generator, OgaAbstract {};
 struct OgaGeneratorParams : Generators::GeneratorParams, OgaAbstract {};
 struct OgaMtpGenerator : Generators::MtpGenerator, OgaAbstract {};
+struct OgaDFlash2Generator : Generators::DFlash2Generator, OgaAbstract {};
 struct OgaImages : Generators::Images, OgaAbstract {};
 struct OgaModel : Generators::Model, OgaAbstract {};
 struct OgaMultiModalProcessor : Generators::MultiModalProcessor, OgaAbstract {};
@@ -761,6 +763,72 @@ OgaResult* OGA_API_CALL OgaMtpGenerator_GetSpeculativeStats(
 }
 
 void OGA_API_CALL OgaDestroyMtpGenerator(OgaMtpGenerator* p) { delete static_cast<Generators::MtpGenerator*>(p); }
+
+OgaResult* OGA_API_CALL OgaCreateDFlash2Generator(const char* config_path, size_t max_length,
+                                                 float confidence_threshold, OgaDFlash2Generator** out) {
+  OGA_TRY
+  if (!config_path || !out)
+    throw std::invalid_argument("config_path and out must not be null.");
+  auto config = Generators::CreateConfig(Generators::GetOrtEnv(), config_path);
+  std::optional<float> threshold;
+  if (confidence_threshold >= 0)
+    threshold = confidence_threshold;
+  *out = ReturnUnique<OgaDFlash2Generator>(
+      std::make_unique<Generators::DFlash2Generator>(*config, max_length, threshold));
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaDFlash2Generator_Reset(OgaDFlash2Generator* generator, size_t max_draft_tokens) {
+  OGA_TRY
+  generator->Reset(max_draft_tokens);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaDFlash2Generator_AppendTokens(OgaDFlash2Generator* generator, const int32_t* input_ids,
+                                                       size_t input_ids_count) {
+  OGA_TRY
+  if (!input_ids)
+    throw std::invalid_argument("input_ids must not be null.");
+  generator->AppendTokens(std::span<const int32_t>{input_ids, input_ids_count});
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaDFlash2Generator_GenerateNextToken(OgaDFlash2Generator* generator) {
+  OGA_TRY
+  generator->GenerateNextToken();
+  return nullptr;
+  OGA_CATCH
+}
+
+bool OGA_API_CALL OgaDFlash2Generator_IsDone(const OgaDFlash2Generator* generator) {
+  return generator->IsDone();
+}
+
+size_t OGA_API_CALL OgaDFlash2Generator_GetSequenceCount(const OgaDFlash2Generator* generator) {
+  return generator->GetSequence().size();
+}
+
+const int32_t* OGA_API_CALL OgaDFlash2Generator_GetSequenceData(const OgaDFlash2Generator* generator) {
+  return generator->GetSequence().data();
+}
+
+OgaResult* OGA_API_CALL OgaDFlash2Generator_GetSpeculativeStats(const OgaDFlash2Generator* generator,
+                                                              OgaSpeculativeStats** out) {
+  OGA_TRY
+  if (!out)
+    throw std::invalid_argument("out must not be null.");
+  *out = ReturnUnique<OgaSpeculativeStats>(
+      std::make_unique<Generators::SpeculativeStats>(generator->GetSpeculativeStats()));
+  return nullptr;
+  OGA_CATCH
+}
+
+void OGA_API_CALL OgaDestroyDFlash2Generator(OgaDFlash2Generator* p) {
+  delete static_cast<Generators::DFlash2Generator*>(p);
+}
 
 bool OGA_API_CALL OgaGenerator_IsDone(OgaGenerator* generator) {
   return generator->IsDone();

@@ -675,6 +675,8 @@ struct Config {
 
       struct Outputs {
         std::string logits{Defaults::LogitsName};
+        std::string greedy_token_ids;
+        std::string greedy_token_probability;  // Optional float32 top-1 probability per row.
         std::string present_key_names{Defaults::PresentKeyName};
         std::string present_value_names{Defaults::PresentValueName};
         std::string present_key_scale_names;
@@ -740,6 +742,8 @@ struct Config {
     // hidden-state output and the head's feedback output.
     struct Mtp {
       bool enabled{true};
+      bool defer_target_replay{false};
+      bool prefill_head{false};
       struct IndexShare {
         bool enabled{false};
         int base_capacity{};
@@ -926,6 +930,40 @@ struct Config {
         std::string present_key_scale_names;
         std::string present_value_scale_names;
       } outputs;
+
+      // Single-request greedy runtime with contiguous KV (DFlash2Generator). Its target and drafter
+      // graphs use a different I/O contract from the paged Engine drafter described above.
+      struct Contiguous {
+        std::string verify_filename;    // Target graph that verifies the anchor plus the drafts.
+        std::string rollback_filename;  // Replays recurrent state over the accepted prefix.
+        int max_cache_length{};         // Target KV slots; must cover max_length plus one draft block.
+        int prefill_chunk_size{256};
+        float confidence_threshold{0.6f};  // Applied from the second draft onward.
+
+        struct VerifyOutputs {
+          std::string next_tokens{"next_ids"};          // Greedy token id per verified row.
+          std::string aux_hidden_states{"dflash_taps"};  // Drafter context per verified row.
+        } verify_outputs;
+
+        struct DraftInputs {
+          std::string context_hidden_states{"ctx_taps"};
+          std::string context_position_ids{"ctx_pos"};
+          std::string block_embeds{"block_embeds"};
+          std::string block_position_ids{"block_pos"};
+          std::string anchor_id{"anchor_id"};
+          std::string past_key_names{"past_k%d"};
+          std::string past_value_names{"past_v%d"};
+        } draft_inputs;
+
+        struct DraftOutputs {
+          std::string token_ids{"draft_ids"};
+          std::string confidence{"conf"};
+          std::string present_key_names{"present_k%d"};
+          std::string present_value_names{"present_v%d"};
+        } draft_outputs;
+
+        bool IsConfigured() const noexcept { return !verify_filename.empty(); }
+      } contiguous;
     } dflash2;
 
     std::optional<Decoder> draft;
@@ -960,6 +998,7 @@ struct Config {
     // Fixed proposal width when min_adaptive_k is 0. Four conservatively amortizes target
     // verification without excessive draft work; the best value depends on acceptance and EP cost.
     int max_draft_tokens{4};
+    float mtp_draft_confidence_threshold{};  // 0 disables the greedy MTP gate.
     int ngram_size{};             // 0 disables n-gram decoding; 2-16 matches the last N-1 tokens.
     bool ngram_chained_lookup{};  // Refill the proposal by repeatedly looking up synthetic context.
     // 0 disables adaptation. Values 1-16 enable it and set the starting width and floor;

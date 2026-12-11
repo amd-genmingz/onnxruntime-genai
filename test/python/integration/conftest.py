@@ -38,6 +38,11 @@ def pytest_addoption(parser):
         help="Exported paged Qwen3.8 WebGPU DFlash2 model directory for opt-in precision, token and activity tests.",
     )
     group.addoption(
+        "--dflash2-contiguous-model",
+        default=None,
+        help="Contiguous-KV DFlash2 model directory for the opt-in DFlash2Generator smoke test.",
+    )
+    group.addoption(
         "--run-engine-tests",
         action="store_true",
         default=False,
